@@ -157,7 +157,7 @@ int main(void)
     if (last_out == 0xFFFF || (duty > last_out + 2U) || (duty + 2U < last_out) || duty == 0U || duty == 1000U)
     {
       last_out = duty;
-      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, duty);           /* TIM2->CCR1 */
+      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800);           /* TIM2->CCR1 */
     }
 
     if (HAL_GetTick() - t_print >= 500)
