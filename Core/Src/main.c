@@ -87,6 +87,22 @@ static void MX_TIM2_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_IWDG_Init(void);
+
+void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim)
+{
+  GPIO_InitTypeDef GPIO_InitStruct = {0};
+
+  if (htim->Instance == TIM2)
+  {
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+
+    GPIO_InitStruct.Pin = GPIO_PIN_0;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+  }
+}
+
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -376,6 +392,7 @@ static void MX_TIM2_Init(void)
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
 
   /* USER CODE BEGIN TIM2_Init 1 */
 
@@ -390,6 +407,10 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
+  if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
   sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
   if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
   {
@@ -401,6 +422,19 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
+  /* TIM2 Channel 1: PWM 모드 1, 시작 듀티 약 50% */
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 1800;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+
+  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* PA0를 TIM2_CH1 출력 핀으로 설정 */
+  HAL_TIM_MspPostInit(&htim2);
+
   /* USER CODE BEGIN TIM2_Init 2 */
   /* TIM2: 64MHz / (PSC+1 = 64) = 1MHz, ARR = 999 -> 1kHz PWM, CCR1 = 0..1000 (듀티 0..100%)
    *   TIM2->PSC = 63, TIM2->ARR = 999, TIM2->CR1.ARPE = 1, TIM2->CCMR1.OC1M = 110 (PWM 모드 1), TIM2->CCER.CC1P = 0 */
