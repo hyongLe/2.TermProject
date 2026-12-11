@@ -16,19 +16,26 @@
  ******************************************************************************
  */
 /**
- * 07_ADC_Potentiometer_PWM_c  —  [계층: HAL]  가변저항으로 LED 밝기 조절: ADC(입력) + TIM PWM(출력) + 감마 보정
+ * ADC 취득 + 20kHz PWM 출력 + UART 전송 시스템  (NUCLEO-F103RB, HAL)
  *
- * "센서 값 -> 처리 -> 액추에이터" 를 가장 단순하게 보여 주는 예제.
- *   입력 : PA1 (ADC1_IN1) 에 가변저항 가운데 단자, 양 끝은 3.3V / GND.  연속 변환 + DMA 로 최신값을 항상 변수에 유지.
- *   처리 : 1) 이동 평균(8샘플)으로 노이즈 억제
- *          2) 감마 보정(밝기 ≈ 입력^2): 사람 눈은 밝기를 로그에 가깝게 느끼므로 선형 듀티는 낮은 쪽이 너무 급하게 밝아진다.
- *          3) 히스테리시스(불감대): 감마 후 듀티가 이전 출력과 3 이상 다를 때만 갱신 -> 값이 미세하게 떨려도 출력이 깜빡이지 않게
- *   출력 : TIM2_CH1 (PA0) 1kHz PWM -> 저항(330Ω) -> 외부 LED -> GND.   (온보드 LD2 는 PA5 = PWM 채널이 아님)
+ *   TIM3 (1kHz TRGO) -> ADC1_IN1 (PA1) -> DMA -> 이동 평균 -> 감마 보정 -> TIM2_CH1 PWM (PA0) 듀티
+ *                                                                      -> USART2 로 ADC / 듀티 전송 (0.5초마다)
  *
- * PWM: TIM2 64MHz/64 = 1MHz, ARR = 1000-1, CCR1 = 0..1000 (듀티 0..100%).  ADC 12비트(0..4095) -> 감마 -> 0..1000
- *   duty = (adc/4095)^2 x 1000 = adc x adc / 16765 (정수 연산, adc = 4095 일 때 1000)
+ *   입력 : PA1 (ADC1_IN1)  가변저항 또는 AD2 파형 발생기. 0 ~ 3.3V 를 넘기지 않는다.
+ *   출력 : PA0 (TIM2_CH1)  20kHz PWM -> 저항(330Ω) -> LED -> GND
+ *          PA4 (ADC_TICK)  ADC 변환이 끝날 때마다 반전. 1ms 마다 에지 -> 500Hz 구형파면 샘플링 1kHz
+ *          PA5 (LD2)       버튼을 누를 때마다 반전
+ *   버튼 : PC13 (B1)       누르면 IWDG 갱신을 멈춰 약 2초 뒤 리셋되는지 시험
  *
- * ISR: 인터럽트를 사용하지 않는다 (ADC 는 DMA 가 최신값을 갱신, main 이 20ms 마다 읽는다).
+ * 계산 (SYSCLK = HSE 8MHz x 9 = 72MHz, APB2 = 72MHz, APB1 = 36MHz, TIM2/TIM3 클럭 = 36MHz x 2 = 72MHz)
+ *   PWM    : 72MHz / ((0+1) x (3599+1))  = 20kHz   (TIM2 PSC = 0,  ARR = 3599)
+ *   듀티   : CCR1 = D(%) x (ARR+1) / 100           (분해능 1/3600)
+ *   샘플링 : 72MHz / ((71+1) x (999+1))  = 1kHz    (TIM3 PSC = 71, ARR = 999, TRGO = Update)
+ *   ADC    : 72MHz / 6 = 12MHz, (239.5 + 12.5) / 12MHz = 21us < 1ms
+ *   IWDG   : 64 x (1249+1) / 40kHz = 2.0s          (LSI 는 30 ~ 60kHz 이므로 실제 1.3 ~ 2.7s)
+ *   감마   : duty = (adc/4095)^2 x 1000 = adc x adc / 16765 (0.1% 단위 정수 연산)
+ *
+ * ISR: DMA1_Channel1 전송 완료(1kHz)에서 PA4 반전과 이동 평균만 하고, 나머지는 main 루프(약 20ms 주기)가 처리한다.
  */
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
@@ -47,6 +54,7 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
+#define ADC_AVG_SIZE  8U   /* 이동 평균 샘플 수 (2의 거듭제곱), 1kHz 에서 8ms 구간 */
 
 /* USER CODE END PD */
 
@@ -67,7 +75,8 @@ TIM_HandleTypeDef htim3;
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
-static volatile uint16_t adc_val;  
+static volatile uint16_t adc_val;        /* DMA 가 1ms 마다 갱신 */
+static volatile uint32_t adc_filtered;   /* 이동 평균 결과 (ISR 이 쓰고 main 이 읽음) */
 
 static uint8_t iwdg_test_mode = 0U;
 
@@ -87,22 +96,6 @@ static void MX_TIM2_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM3_Init(void);
 static void MX_IWDG_Init(void);
-
-void HAL_TIM_MspPostInit(TIM_HandleTypeDef *htim)
-{
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
-
-  if (htim->Instance == TIM2)
-  {
-    __HAL_RCC_GPIOA_CLK_ENABLE();
-
-    GPIO_InitStruct.Pin = GPIO_PIN_0;
-    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-  }
-}
-
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -119,8 +112,7 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-  uint32_t hist[8] = {0}, sum = 0;
-  uint32_t idx = 0, filtered = 0, last_out = 0xFFFF;
+  uint32_t filtered = 0, last_out = 0xFFFF;
   char msg[64];
   /* USER CODE END 1 */
 
@@ -160,11 +152,6 @@ if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1) != HAL_OK)
 {
     Error_Handler();
 }
-
-__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800U);
-
-  ADC1->CR2 |= ADC_CR2_TSVREFE;  // 내부 온도 센서 경로 활성화
-  HAL_Delay(1);
 
   if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK)
 {
@@ -224,12 +211,8 @@ __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800U);
     }
     HAL_Delay(20);
 
-    /* 1) 이동 평균 (링 버퍼로 합계를 유지) */
-    sum -= hist[idx];
-    hist[idx] = adc_val;
-    sum += hist[idx];
-    idx = (idx + 1) & 7;
-    filtered = sum >> 3;
+    /* 1) 이동 평균은 HAL_ADC_ConvCpltCallback() 에서 1kHz 로 계산한다 */
+    filtered = adc_filtered;
 
     /* 2) 감마 보정 후 3) 히스테리시스: 새 듀티가 이전 출력과 3 이상 다를 때만 갱신 (0 과 1000 은 즉시 반영) */
     uint32_t duty = (filtered * filtered) / 16765U;
@@ -237,7 +220,9 @@ __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800U);
     if (last_out == 0xFFFF || (duty > last_out + 2U) || (duty + 2U < last_out) || duty == 0U || duty == 1000U)
     {
       last_out = duty;
-      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800);           /* TIM2->CCR1 */
+      /* CCR1 = D x (ARR+1), duty 는 0.1% 단위 */
+      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1,
+                            duty * (__HAL_TIM_GET_AUTORELOAD(&htim2) + 1U) / 1000U);
    }
 
     if (HAL_GetTick() - t_print >= 500)
@@ -275,7 +260,7 @@ void SystemClock_Config(void)
   RCC_OscInitStruct.LSIState = RCC_LSI_ON;
   RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
   RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
-  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL2;
+  RCC_OscInitStruct.PLL.PLLMUL = RCC_PLL_MUL9;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
   {
     Error_Handler();
@@ -287,15 +272,15 @@ void SystemClock_Config(void)
                               |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
   RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
-  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
   RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_2) != HAL_OK)
   {
     Error_Handler();
   }
   PeriphClkInit.PeriphClockSelection = RCC_PERIPHCLK_ADC;
-  PeriphClkInit.AdcClockSelection = RCC_ADCPCLK2_DIV2;
+  PeriphClkInit.AdcClockSelection = RCC_ADCPCLK2_DIV6;
   if (HAL_RCCEx_PeriphCLKConfig(&PeriphClkInit) != HAL_OK)
   {
     Error_Handler();
@@ -336,7 +321,7 @@ static void MX_ADC1_Init(void)
 
   /** Configure Regular Channel
   */
-  sConfig.Channel = ADC_CHANNEL_TEMPSENSOR;
+  sConfig.Channel = ADC_CHANNEL_1;
   sConfig.Rank = ADC_REGULAR_RANK_1;
   sConfig.SamplingTime = ADC_SAMPLETIME_239CYCLES_5;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
@@ -344,8 +329,8 @@ static void MX_ADC1_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN ADC1_Init 2 */
-  /* ADC1->CR2.CONT = 1 (연속 변환), 샘플 71.5 사이클 (SMPR2), SQR3.SQ1 = CH1 (PA1)
-   * ADC 클럭 prescaler (RCC->CFGR.ADCPRE, 64/6 = 10.67MHz) 는 SystemClock_Config() 에서 설정된다. */
+  /* CONT = 0, EXTSEL = TIM3_TRGO (1kHz 마다 1회 변환), SQR3.SQ1 = CH1 (PA1), 샘플링 239.5 사이클
+   * ADC 클럭은 SystemClock_Config() 에서 72MHz / 6 = 12MHz (최대 14MHz) */
   /* USER CODE END ADC1_Init 2 */
 
 }
@@ -367,7 +352,7 @@ static void MX_IWDG_Init(void)
   /* USER CODE END IWDG_Init 1 */
   hiwdg.Instance = IWDG;
   hiwdg.Init.Prescaler = IWDG_PRESCALER_64;
-  hiwdg.Init.Reload = 4095;
+  hiwdg.Init.Reload = 1249;
   if (HAL_IWDG_Init(&hiwdg) != HAL_OK)
   {
     Error_Handler();
@@ -407,12 +392,12 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
-  if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
   {
     Error_Handler();
   }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
   {
     Error_Handler();
   }
@@ -422,23 +407,18 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
-  /* TIM2 Channel 1: PWM 모드 1, 시작 듀티 약 50% */
   sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 1800;
+  sConfigOC.Pulse = 0;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-
   if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
   {
     Error_Handler();
   }
-  /* PA0를 TIM2_CH1 출력 핀으로 설정 */
-  HAL_TIM_MspPostInit(&htim2);
-
   /* USER CODE BEGIN TIM2_Init 2 */
-  /* TIM2: 64MHz / (PSC+1 = 64) = 1MHz, ARR = 999 -> 1kHz PWM, CCR1 = 0..1000 (듀티 0..100%)
-   *   TIM2->PSC = 63, TIM2->ARR = 999, TIM2->CR1.ARPE = 1, TIM2->CCMR1.OC1M = 110 (PWM 모드 1), TIM2->CCER.CC1P = 0 */
+  /* TIM2: 72MHz / (PSC+1 = 1) / (ARR+1 = 3600) = 20kHz PWM, CCR1 = 0..3600 (듀티 0..100%) */
   /* USER CODE END TIM2_Init 2 */
+  HAL_TIM_MspPostInit(&htim2);
 
 }
 
@@ -482,7 +462,7 @@ static void MX_TIM3_Init(void)
     Error_Handler();
   }
   /* USER CODE BEGIN TIM3_Init 2 */
-
+  /* TIM3: 72MHz / (PSC+1 = 72) / (ARR+1 = 1000) = 1kHz, Update 이벤트(TRGO)가 ADC1 변환을 시작 */
   /* USER CODE END TIM3_Init 2 */
 
 }
@@ -555,7 +535,7 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, ADC_TICK_Pin|LD2_Pin, GPIO_PIN_RESET);
 
   /*Configure GPIO pin : PC13 */
   GPIO_InitStruct.Pin = GPIO_PIN_13;
@@ -563,12 +543,12 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
-  /*Configure GPIO pin : LD2_Pin */
-  GPIO_InitStruct.Pin = LD2_Pin;
+  /*Configure GPIO pins : ADC_TICK_Pin LD2_Pin */
+  GPIO_InitStruct.Pin = ADC_TICK_Pin|LD2_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(LD2_GPIO_Port, &GPIO_InitStruct);
+  HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
@@ -576,6 +556,29 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/**
+  * @brief ADC 변환 1회 완료 (DMA1_Channel1 전송 완료 인터럽트, 1kHz)
+  */
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
+{
+  static uint32_t hist[ADC_AVG_SIZE];
+  static uint32_t sum, idx;
+
+  if (hadc->Instance != ADC1)
+  {
+    return;
+  }
+
+  /* 샘플링 주기 측정용: 1ms 마다 반전 -> AD2 에서 500Hz 구형파 */
+  HAL_GPIO_TogglePin(ADC_TICK_GPIO_Port, ADC_TICK_Pin);
+
+  /* 이동 평균 (링 버퍼로 합계를 유지) */
+  sum -= hist[idx];
+  hist[idx] = adc_val;
+  sum += hist[idx];
+  idx = (idx + 1U) % ADC_AVG_SIZE;
+  adc_filtered = sum / ADC_AVG_SIZE;
+}
 /* USER CODE END 4 */
 
 /**
