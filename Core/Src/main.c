@@ -179,17 +179,17 @@ __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800U);
     filtered = sum >> 3;
 
     /* 2) 감마 보정 후 3) 히스테리시스: 새 듀티가 이전 출력과 3 이상 다를 때만 갱신 (0 과 1000 은 즉시 반영) */
-    //uint32_t duty = (filtered * filtered) / 16765U;
-    //if (duty > 1000U) duty = 1000U;
-    //if (last_out == 0xFFFF || (duty > last_out + 2U) || (duty + 2U < last_out) || duty == 0U || duty == 1000U)
-    //{
-      //last_out = duty;
-      //__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800);           /* TIM2->CCR1 */
-   //}
-
-    if (HAL_GetTick() - t_print >= 500)
+    uint32_t duty = (filtered * filtered) / 16765U;
+    if (duty > 1000U) duty = 1000U;
+    if (last_out == 0xFFFF || (duty > last_out + 2U) || (duty + 2U < last_out) || duty == 0U || duty == 1000U)
     {
-      t_print += 500;
+      last_out = duty;
+      //__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800);           /* TIM2->CCR1 */
+   }
+
+    if (HAL_GetTick() - t_print >= 100)
+    {
+      t_print += 100;
       int n = snprintf(msg, sizeof msg, "adc=%4lu  duty=%3lu.%lu%%\r\n", (unsigned long)filtered,
                        (unsigned long)(last_out / 10), (unsigned long)(last_out % 10));
       HAL_UART_Transmit(&huart2, (uint8_t *)msg, (uint16_t)n, 100);
