@@ -77,6 +77,9 @@ static void MX_ADC1_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM3_Init(void);
+
+void HAL_TIM_MspPostInit(TIM_HandleTypeDef *tim);
+
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -121,7 +124,22 @@ int main(void)
   MX_TIM2_Init();
   MX_USART2_UART_Init();
   MX_TIM3_Init();
+
   /* USER CODE BEGIN 2 */
+  const char boot_msg[] = "UART INIT OK\r\n";
+HAL_UART_Transmit(&huart2,
+                  (uint8_t *)boot_msg,
+                  sizeof(boot_msg) - 1U,
+                  100);
+
+/* PWM을 먼저 시작해 ADC 문제와 분리해서 시험 */
+if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1) != HAL_OK)
+{
+    Error_Handler();
+}
+
+__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800U);
+
   ADC1->CR2 |= ADC_CR2_TSVREFE;  // 내부 온도 센서 경로 활성화
   HAL_Delay(1);
 
@@ -140,7 +158,6 @@ int main(void)
 {
     Error_Handler();
 }
-
 
   uint32_t t_print = HAL_GetTick();
   /* USER CODE END 2 */
@@ -289,6 +306,7 @@ static void MX_TIM2_Init(void)
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
 
   /* USER CODE BEGIN TIM2_Init 1 */
 
@@ -303,6 +321,10 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
+  if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
   sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
   if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
   {
@@ -314,6 +336,19 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
+  /* TIM2 Channel 1: PWM 모드 1, 시작 듀티 약 50% */
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 1800;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+
+  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* PA0를 TIM2_CH1 출력 핀으로 설정 */
+  HAL_TIM_MspPostInit(&htim2);
+
   /* USER CODE BEGIN TIM2_Init 2 */
   /* TIM2: 64MHz / (PSC+1 = 64) = 1MHz, ARR = 999 -> 1kHz PWM, CCR1 = 0..1000 (듀티 0..100%)
    *   TIM2->PSC = 63, TIM2->ARR = 999, TIM2->CR1.ARPE = 1, TIM2->CCMR1.OC1M = 110 (PWM 모드 1), TIM2->CCER.CC1P = 0 */
