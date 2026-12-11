@@ -67,6 +67,13 @@ UART_HandleTypeDef huart2;
 /* USER CODE BEGIN PV */
 static volatile uint16_t adc_val;  
 
+static uint8_t iwdg_test_mode = 0U;
+
+static GPIO_PinState button_last_sample = GPIO_PIN_SET;
+static GPIO_PinState button_stable_state = GPIO_PIN_SET;
+static uint32_t button_change_tick = 0U;
+
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -77,9 +84,6 @@ static void MX_ADC1_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_USART2_UART_Init(void);
 static void MX_TIM3_Init(void);
-
-void HAL_TIM_MspPostInit(TIM_HandleTypeDef *tim);
-
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
@@ -124,7 +128,6 @@ int main(void)
   MX_TIM2_Init();
   MX_USART2_UART_Init();
   MX_TIM3_Init();
-
   /* USER CODE BEGIN 2 */
   const char boot_msg[] = "UART INIT OK\r\n";
 HAL_UART_Transmit(&huart2,
@@ -167,8 +170,37 @@ __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800U);
   while (1)
   {
     /* USER CODE END WHILE */
-
     /* USER CODE BEGIN 3 */
+    GPIO_PinState button_now =
+        HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13);
+
+    /* 입력이 바뀌면 안정화 시간을 다시 세기 시작 */
+    if (button_now != button_last_sample)
+    {
+        button_last_sample = button_now;
+        button_change_tick = HAL_GetTick();
+    }
+
+    /* 30 ms 동안 같은 상태면 유효한 버튼 상태로 인정 */
+    if ((HAL_GetTick() - button_change_tick) >= 30U &&
+        button_stable_state != button_last_sample)
+    {
+        button_stable_state = button_last_sample;
+
+        /* PC13이 LOW가 된 순간, 즉 버튼을 누른 순간 한 번만 실행 */
+        if (button_stable_state == GPIO_PIN_RESET)
+        {
+            HAL_GPIO_TogglePin(GPIOA, GPIO_PIN_5);
+
+            const char button_msg[] = "B1 PRESSED: LD2 toggled\r\n";
+            HAL_UART_Transmit(&huart2,
+                              (uint8_t *)button_msg,
+                              sizeof(button_msg) - 1U,
+                              100);
+
+            iwdg_test_mode = 1U;
+        }
+    }
     HAL_Delay(20);
 
     /* 1) 이동 평균 (링 버퍼로 합계를 유지) */
@@ -184,12 +216,12 @@ __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800U);
     if (last_out == 0xFFFF || (duty > last_out + 2U) || (duty + 2U < last_out) || duty == 0U || duty == 1000U)
     {
       last_out = duty;
-      //__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800);           /* TIM2->CCR1 */
+      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800);           /* TIM2->CCR1 */
    }
 
-    if (HAL_GetTick() - t_print >= 100)
+    if (HAL_GetTick() - t_print >= 500)
     {
-      t_print += 100;
+      t_print += 500;
       int n = snprintf(msg, sizeof msg, "adc=%4lu  duty=%3lu.%lu%%\r\n", (unsigned long)filtered,
                        (unsigned long)(last_out / 10), (unsigned long)(last_out % 10));
       HAL_UART_Transmit(&huart2, (uint8_t *)msg, (uint16_t)n, 100);
@@ -306,7 +338,6 @@ static void MX_TIM2_Init(void)
 
   TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
-  TIM_OC_InitTypeDef sConfigOC = {0};
 
   /* USER CODE BEGIN TIM2_Init 1 */
 
@@ -321,10 +352,6 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
-  if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
-  {
-    Error_Handler();
-  }
   sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
   if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
   {
@@ -336,19 +363,6 @@ static void MX_TIM2_Init(void)
   {
     Error_Handler();
   }
-  /* TIM2 Channel 1: PWM 모드 1, 시작 듀티 약 50% */
-  sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 1800;
-  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
-  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
-
-  if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* PA0를 TIM2_CH1 출력 핀으로 설정 */
-  HAL_TIM_MspPostInit(&htim2);
-
   /* USER CODE BEGIN TIM2_Init 2 */
   /* TIM2: 64MHz / (PSC+1 = 64) = 1MHz, ARR = 999 -> 1kHz PWM, CCR1 = 0..1000 (듀티 0..100%)
    *   TIM2->PSC = 63, TIM2->ARR = 999, TIM2->CR1.ARPE = 1, TIM2->CCMR1.OC1M = 110 (PWM 모드 1), TIM2->CCER.CC1P = 0 */
@@ -469,7 +483,13 @@ static void MX_GPIO_Init(void)
   __HAL_RCC_GPIOB_CLK_ENABLE();
 
   /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(LD2_GPIO_Port, LD2_Pin, GPIO_PIN_RESET);
+  HAL_GPIO_WritePin(GPIOA, GPIO_PIN_5, GPIO_PIN_RESET);
+
+  /*Configure GPIO pin : PC13 */
+  GPIO_InitStruct.Pin = GPIO_PIN_13;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
 
   /*Configure GPIO pin : LD2_Pin */
   GPIO_InitStruct.Pin = LD2_Pin;
