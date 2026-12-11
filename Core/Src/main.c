@@ -57,6 +57,7 @@
 
 /* Private variables ---------------------------------------------------------*/
 ADC_HandleTypeDef hadc1;
+DMA_HandleTypeDef hdma_adc1;
 
 TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim3;
@@ -71,6 +72,7 @@ static volatile uint16_t adc_val;
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_USART2_UART_Init(void);
@@ -114,23 +116,31 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_ADC1_Init();
   MX_TIM2_Init();
   MX_USART2_UART_Init();
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
-  if (HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1) != HAL_OK) Error_Handler();  
-   /* TIM2->CCER.CC1E = 1, CR1.CEN = 1 */
+  ADC1->CR2 |= ADC_CR2_TSVREFE;  // 내부 온도 센서 경로 활성화
+  HAL_Delay(1);
+
   if (HAL_ADCEx_Calibration_Start(&hadc1) != HAL_OK)
 {
     Error_Handler();
-}                                        /* ADC1->CR2.CAL */
-  if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)&adc_val, 1) != HAL_OK) Error_Handler();
+}
 
+  if (HAL_ADC_Start_DMA(&hadc1, (uint32_t *)&adc_val, 1) != HAL_OK)
+{
+    Error_Handler();
+}
+
+/* ADC 변환을 시작시키는 TIM3를 마지막에 시작 */
   if (HAL_TIM_Base_Start(&htim3) != HAL_OK)
 {
     Error_Handler();
 }
+
 
   uint32_t t_print = HAL_GetTick();
   /* USER CODE END 2 */
@@ -152,13 +162,13 @@ int main(void)
     filtered = sum >> 3;
 
     /* 2) 감마 보정 후 3) 히스테리시스: 새 듀티가 이전 출력과 3 이상 다를 때만 갱신 (0 과 1000 은 즉시 반영) */
-    uint32_t duty = (filtered * filtered) / 16765U;
-    if (duty > 1000U) duty = 1000U;
-    if (last_out == 0xFFFF || (duty > last_out + 2U) || (duty + 2U < last_out) || duty == 0U || duty == 1000U)
-    {
-      last_out = duty;
-      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800);           /* TIM2->CCR1 */
-    }
+    //uint32_t duty = (filtered * filtered) / 16765U;
+    //if (duty > 1000U) duty = 1000U;
+    //if (last_out == 0xFFFF || (duty > last_out + 2U) || (duty + 2U < last_out) || duty == 0U || duty == 1000U)
+    //{
+      //last_out = duty;
+      //__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 1800);           /* TIM2->CCR1 */
+   //}
 
     if (HAL_GetTick() - t_print >= 500)
     {
@@ -386,6 +396,22 @@ static void MX_USART2_UART_Init(void)
   /* USER CODE BEGIN USART2_Init 2 */
 
   /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA1_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA1_Channel1_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA1_Channel1_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA1_Channel1_IRQn);
 
 }
 
