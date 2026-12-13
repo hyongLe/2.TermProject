@@ -92,3 +92,6 @@ pio run -t upload
 
 - IWDG를 구동하는 LSI는 30 ~ 60 kHz로 편차가 커서 실제 리셋 시간은 약 1.3 ~ 2.7초입니다.
 - UART는 전송이 끝날 때까지 기다리는 방식이라, 전송 중에는 메인 루프가 잠시 멈춥니다. ADC 샘플링과 PWM은 하드웨어로 동작해 영향을 받지 않습니다.
+
+- ##링크
+- https://youtu.be/PMxlk_3G4AA?si=0ZoRUYatHCwjM8z_
